@@ -1,0 +1,366 @@
+\documentclass[11pt]{article}
+
+% ------------------------------------------------------------------
+% Packages
+% ------------------------------------------------------------------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[margin=1in]{geometry}
+
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage[font=small,labelfont=bf]{caption}
+\captionsetup[table]{position=top,skip=6pt}
+
+% hyperref is loaded last
+\usepackage[hidelinks]{hyperref}
+\hypersetup{
+  pdftitle={No Detectable Loss at Half the Time: Thinking Budgets for an Offline Coding Agent Under a Total Runtime Limit},
+  pdfauthor={Chaitanya Vardhan Ponna}
+}
+
+% ------------------------------------------------------------------
+% Helpers
+% ------------------------------------------------------------------
+% Left-aligned wrapping column for tabularx
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+% Multi-line table header cell: \hd{Thinking\\budget}
+\newcommand{\hd}[1]{\begin{tabular}[b]{@{}c@{}}#1\end{tabular}}
+% Tighter lists
+\setlist{itemsep=2pt}
+
+% ------------------------------------------------------------------
+\title{No Detectable Loss at Half the Time: Thinking Budgets for an Offline Coding Agent Under a Total Runtime Limit}
+\author{Chaitanya Vardhan Ponna\\Independent Researcher}
+\date{}
+
+\begin{document}
+\maketitle
+
+% ==================================================================
+\begin{abstract}
+When a coding agent runs on local hardware under a limit on total runtime, how much time it uses decides whether it scores at all. We study repair agents in the Kaggle Gemma 4 Developer Agent competition: Gemma-4 31B in int4 on four L4 GPUs, about 120 hidden tasks, a 12-hour total limit. On 36 paired tasks, eight agent configurations resolved between 8 and 14 tasks, all drawn from the same 14, and no pairwise difference survived correction for multiple comparisons: within this design space the solve rate was capped by the model and the task set, not by the configuration. Time was not. Our decode-budgeted design with a 256-token thinking budget resolved 12 tasks, as did the strongest public 8-minute notebook (paired difference 0.00, 95\% CI $\pm 0.08$), and on the 11 tasks both resolved it was faster on every one (median 87~s against 188~s; sign test $p = 0.001$). Traces show why: at thinking budgets of 1,024 tokens or more, long reasoning turns take 33--45\% of agent time (5\% at 256), and in the 8-minute regime context summarization takes a further 14--19\%. All six of our final submissions in the longer regime exceeded the runtime limit and scored nothing; the tight design finished 2,392nd of 7,142 teams (private score 0.15). The winning entry instead exploited the test-based grader. Code and per-task results: \url{https://github.com/chaituviking/offline-agent-time-budget}.
+\end{abstract}
+
+% ==================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Coding agents are evaluated mostly on how many issues they resolve, on benchmarks such as SWE-bench~\cite{r1,r2}, with frontier models and generous budgets~\cite{r3,r4,r6}. Open-weight models bring a different regime: agents that run offline on everyday hardware, where reading a file or running a script costs seconds but decoding is slow; a 2,000-token reasoning turn costs about a minute on our hardware. When the evaluation also limits the \emph{total} runtime across all tasks, an agent's design is a budgeting problem first. Work on test-time compute asks how to allocate inference compute per problem to maximize accuracy~\cite{r7}; here the allocation is in wall-clock time, and the budget is shared across all tasks. Spending more time per task raises the chance of solving that task, and also the risk that the whole run exceeds the limit and scores nothing.
+
+The Kaggle Gemma 4 Developer Agent competition is a clean instance. Every team drives the same Gemma-4 31B model~\cite{r14} on four NVIDIA L4 GPUs through the same agent framework, and each submission must finish about 120 hidden repair tasks in 12 hours. Teams control only the prompt, budgets, sampling settings and optional deterministic scripts. Scores are also noisy: resubmitting one of our bundles unchanged moved its public score by up to 0.05.
+
+This paper reports what decided the score of one honest agent in this setting, using paired comparisons, per-step traces and the final leaderboard. By \emph{honest} we mean an agent that changes only the code under repair and never reads, alters or targets the tests or the grader. Our central finding has two halves. \textbf{First, within the configurations we tried, the solve rate was capped by the model and the task set:} eight configurations resolved 8--14 of 36 paired tasks, all from the same 14, with no pairwise difference that survives correction for multiple comparisons. \textbf{Second, time per task was not capped, and under a total runtime limit time decided the outcome.} A decode-budgeted agent with a 256-token thinking budget showed no detectable loss in solve rate against the strongest public 8-minute notebook while taking about half the time on the tasks both solved. The longer configurations spent their extra time in long reasoning turns and in the scorer's own context summarization, and all of our final submissions that used them exceeded the limit.
+
+\paragraph{Contributions.}
+\begin{enumerate}[label=\textbf{C\arabic*.}, leftmargin=*]
+  \item \textbf{A paired comparison} of eight agent configurations on the same 36 tasks, spanning a 4.5-minute tight regime and an 8-minute public regime, showing a shared 14-task ceiling and a twofold spread in time on the tasks they solve (\S\ref{sec:ceiling}).
+  \item \textbf{A wall-clock breakdown} of where an offline agent's time goes: long reasoning turns, scorer-side context compaction, whole-file reads, hanging commands and missed clock checks (\S\ref{sec:time}). Prior studies measure reasoning length against resolution~\cite{r8} and context management against dollar cost~\cite{r9}; we measure both as shares of wall-clock time under a total budget, with the summarizer running on the agent's own GPU.
+  \item \textbf{A localization ceiling} on 129 tasks, condensed from our earlier competition writeup: no lexical retriever, even with oracle identifiers, significantly beats BM25 at top-5 function recall (\S\ref{sec:localization}).
+  \item \textbf{A runtime-overflow negative result}, explaining why every one of our final, per-task-optimized submissions failed the total-time rule (\S\ref{sec:overflow}).
+  \item \textbf{An honest leaderboard result} (2,392nd of 7,142) placed next to an exploit-based winning entry, with implications for evaluating coding agents (\S\ref{sec:leaderboard}).
+  \item \textbf{Released artifacts:} all agent bundles, per-task results for the eight configurations, the localization benchmark and the scripts that reproduce Table~\ref{tab:paired} and \S\ref{sec:ceiling}.
+\end{enumerate}
+
+% ==================================================================
+\section{Setting and evaluation protocol}
+\label{sec:setting}
+
+\subsection{The harness}
+\label{sec:harness}
+
+Each submission to the competition is a bundle of configuration files, a system prompt and optional deterministic scripts (``skills'') that drives one fixed model: Gemma-4 31B~\cite{r14}, quantized to int4 and served by vLLM~\cite{r15} with tensor parallelism over four NVIDIA L4 GPUs and a 32,768-token context. The agent framework exposes a small tool set: run a shell command, read a file, edit a file by exact string replacement, report status (including remaining time), and submit a patch. Tasks follow the SWE-bench format~\cite{r1}: an issue statement and a repository snapshot go in, and a patch comes out. The patch is scored by the task's hidden tests. The public pool has 129 tasks from four Python repositories (67 FastAPI, 48 Rich, 13 Requests, 1 HTTPX). The public leaderboard scores about 58 hidden tasks and the private leaderboard about 120.
+
+The bundle sets per-task limits on wall-clock time, tool calls and model turns, and a per-command timeout (60~s in our tight-budget variants, 240~s in the 8-minute ones). Above these sits the constraint this paper is about: \textbf{the whole hidden set must finish within 12 hours, or the submission receives no score.} A per-task cap therefore trades the chance of solving one task against the risk of losing all of them.
+
+\subsection{Harness behaviours that matter}
+\label{sec:behaviours}
+
+Three behaviours of the harness shape every result below. We verified each in the harness documentation, its source or the competition's reference evaluation notebook.
+
+\begin{enumerate}
+  \item \textbf{The working tree is graded on timeout.} When a task's limit expires, whatever edit exists is scored, submitted or not. Edits to test and configuration files are stripped before scoring.
+  \item \textbf{Context compaction is set by the scorer, not the bundle.} When the conversation passes about 14,336 tokens, the framework replaces older events with an LLM-written summary, checking every 15 events and keeping the 5 most recent. That summary is generated by the same model on the same GPUs, so each compaction stalls the agent.
+  \item \textbf{Thinking-history handling.} With a positive thinking budget, \texttt{include\_thoughts: false} keeps thinking on for each call but drops earlier thoughts from the history, while \texttt{true} keeps them. All our tight-budget variants use \texttt{false}; all 8-minute variants use \texttt{true}, as the top public notebooks did.
+\end{enumerate}
+
+\subsection{Noise and protocol}
+\label{sec:protocol}
+
+At a true solve rate near 0.2, the binomial standard deviation on 58 public tasks is about 3 tasks (0.05). Our resubmissions show the same spread: v8b scored 0.15 and 0.10 on two public runs, v6 0.13, 0.13 and 0.10 on three. A single leaderboard draw cannot rank configurations that differ by a few tasks.
+
+We therefore compare configurations on a \textbf{paired} set: the same 36 public tasks (19 FastAPI, 14 Rich, 3 Requests) for every variant, scored by the harness's own verification phase. The runs used Kaggle's 4$\times$L4 machines with three tasks running at once to fit the GPU quota. We record per-task outcomes and durations, and per-step token counts and timestamps from the traces. Differences in resolution are tested with exact McNemar tests. The issue text contains no hints (the \texttt{hints\_text} field is empty on all 129 public tasks), and gold patches are used only for scoring and the offline localization study.
+
+% ==================================================================
+\section{SSG: a decode-budgeted agent design}
+\label{sec:ssg}
+
+\subsection{Design principle}
+\label{sec:design}
+
+On this hardware decoded tokens are the scarce resource, while reading files, running scripts and prefilling a prompt cost seconds. Scout $\rightarrow$ Strike $\rightarrow$ Gate (SSG) follows from that cost model: \textbf{spend decoded tokens only on decisions, and push localization, verification and bookkeeping into deterministic scripts that decode nothing.} The idea is close to Agentless~\cite{r4}, which replaces open-ended agent loops with a fixed localize-repair-validate pipeline. SSG is also a fixed pipeline: the model chooses the anchors and the edit, and decides whether to use up to two retries, but the order of steps is set by the prompt.
+
+\subsection{Components}
+\label{sec:components}
+
+\textbf{Scout} is a zero-token localization script. The model copies 3--6 anchors from the issue (exact identifiers and error strings) and the issue's informative sentences into a query file. Scout splits the repository into one chunk per function, method or class, excludes tests, and ranks chunks with BM25. Anchors are weighted $\times 3$ for symbols and $\times 2$ for error strings, and the rest of the issue text is added at weight 1, so it can add recall but never outrank an anchor. Scout returns ranked candidates and a TOP FILES line that sums each file's best chunk scores. Section~\ref{sec:localization} evaluates this retriever.
+
+\textbf{Strike} is the model's single minimal edit. The prompt treats the top candidate as a navigation hint, not an answer, because issues describe symptoms. The cause is often a sibling function in the same file, so the model reads the surrounding region before editing.
+
+\textbf{Gate} is a zero-token veto script. It rejects empty, oversized or syntactically invalid diffs and edits to protected files, runs nearby existing tests and vetoes only \emph{new} failures, and compares behaviour before and after the edit when the issue has a runnable snippet. It returns PASS, WEAK or REJECT and keeps the best candidate so far. Gate never proposes content; verification only vetoes and breaks ties.
+
+\subsection{Controller and budget}
+\label{sec:controller}
+
+The controller is the system prompt (385 words): Scout, Strike, Gate, up to two retries on the next file in TOP FILES, then finalize. Before every retry the agent calls the status tool, and with under 90 seconds left it finalizes. Because the tree is graded on timeout, the agent always leaves its best candidate in place.
+
+The budget is 4.5 minutes and 22 tool calls per task, with a 60~s command timeout and at most 4,096 output tokens per call. A mean of 4.5 minutes over 120 tasks fills 9 of the 12 hours. The variants in \S\ref{sec:results} differ in one setting at a time from v6: v8b lowers the thinking budget from 1,024 to 256 tokens, v9c adds windowed excerpts to Scout, and v10 adds a re-ranking view and test-aware Gate selection.
+
+\subsection{What is and is not evaluated}
+\label{sec:evaluated}
+
+Only two parts of SSG are measured directly. Scout's localization is measured offline on 129 tasks (\S\ref{sec:localization}), and the whole agent end to end on 36 paired tasks (\S\S\ref{sec:ceiling}--\ref{sec:time}) and on the leaderboard (\S\ref{sec:leaderboard}). Gate's verdict accuracy, the retry policy and the best-candidate rollback are not isolated, so we make no claim about their individual contribution.
+
+% ==================================================================
+\section{Results}
+\label{sec:results}
+
+Sections~\ref{sec:ceiling}--\ref{sec:time} use the paired 36-task set of \S\ref{sec:protocol}. One run covers our four tight-budget builds; a second covers the 8-minute variants, two public notebooks and two of ours built on them (Table~\ref{tab:paired}).
+
+\begin{table}[tbp]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\caption{\textbf{Paired results on 36 tasks.} Durations include time lost to a per-task timeout, so mean times are bounded by each regime's cap (270~s or 480~s). \emph{No patch} counts tasks that ended with an empty diff. The upper four rows and the lower four come from two separate runs on different days, on the same hardware and harness version.}
+\label{tab:paired}
+\begin{tabularx}{\linewidth}{@{}Yl c ccc cc@{}}
+\toprule
+ & & & \multicolumn{3}{c}{Tasks (of 36)} & \multicolumn{2}{c@{}}{Time} \\
+\cmidrule(lr){4-6}\cmidrule(l){7-8}
+Variant & Regime & \hd{Thinking\\budget} & Resolved & Timeouts & \hd{No\\patch} & \hd{Mean\\per task} & \hd{Median\\first edit} \\
+\midrule
+v8b (SSG)                  & 4.5 min, 22 calls & 256   & \textbf{12} & 8  & 14 & \textbf{177~s} & 60~s  \\
+v9c (SSG + windowed Scout) & 4.5 min, 22 calls & 1,024 & 11          & 10 & 13 & 196~s          & 101~s \\
+v6 (SSG)                   & 4.5 min, 22 calls & 1,024 & 10          & 13 & 16 & 198~s          & 102~s \\
+v10 (SSG + re-rank Scout)  & 4.5 min, 22 calls & 1,024 & 8           & 12 & 16 & 211~s          & 96~s  \\
+\midrule
+p22 (public notebook)      & 8 min, 40 calls   & 4,096 & \textbf{12} & 11 & 3  & 354~s          & 150~s \\
+ps (public notebook)       & 5 min, 40 calls   & 4,096 & 11          & 22 & 12 & 288~s          & 159~s \\
+v12 (ps + verify step)     & 8 min, 40 calls   & 4,096 & 11          & 17 & 7  & 402~s          & 172~s \\
+v12t (v12, temperature 1.0)& 8 min, 40 calls   & 4,096 & 14          & 14 & 7  & 404~s          & 233~s \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{A shared ceiling on solves, a twofold spread in time}
+\label{sec:ceiling}
+
+\textbf{Solve rates do not separate.} Across all eight configurations, only 14 of the 36 tasks are ever resolved, and 5 are resolved by every configuration. The four tight-budget variants together reach 13; the four 8-minute variants together reach 14. Changing the localization method (v9c, v10), the verifier (v12), the sampling temperature (v12t) or the budget moves \emph{which} of these 14 tasks a configuration solves, not how many are reachable. Of the 28 pairwise comparisons, one reaches $p < 0.05$ uncorrected (v12t vs v10, 6--0 discordant, $p = 0.031$); none survives a Bonferroni correction (threshold 0.0018). The two configurations that each resolve 12, our tight-budget v8b and the public 8-minute notebook p22, disagree on only two tasks, one each way (exact McNemar $p = 1.0$; paired difference 0.00, bootstrap 95\% CI $[-0.08, +0.08]$, or about $\pm 3$ tasks). The best single result, v12t at 14, solves two tasks p22 misses and loses none ($p = 0.5$; CI $[0.00, +0.14]$). We therefore read Table~\ref{tab:paired} as showing no detectable difference in solve rate at this sample size, not as showing equal solve rates. A difference of up to about three tasks either way would not have been detected. This matches evidence that issue-resolution difficulty is largely a property of the task~\cite{r16}.
+
+\textbf{Time does separate.} Mean time per task in Table~\ref{tab:paired} is bounded by each regime's cap: 9 of v8b's tasks and 15 of p22's ended within 5\% of their limit. A fairer comparison uses the 11 tasks both v8b and p22 resolved, where neither ran out of time. There v8b took a median 87~s and p22 188~s, and v8b was faster on every one of the 11 tasks (exact two-sided sign test, $p = 0.001$). \textbf{On the tasks they both solve, the tight design is about twice as fast, and this is the one difference in our data that is statistically clear.} Both designs, and every other configuration, spend most of their time on tasks nobody solves: 63--73\% of total time goes to the 22 never-resolved tasks, for p22 71\% and for v8b 73\%. The longer regime is not wasting a special share of its time on hopeless tasks. It is slower on everything.
+
+\textbf{What the thinking budget does in isolation.} v8b and p22 differ in many settings at once, so their comparison is one of two complete designs, not of the thinking budget. v8b differs from v6 only in its thinking budget (1,024 $\rightarrow$ 256 tokens). That one change brought the median first edit from 102~s to 60~s and cut timeouts from 13 to 8. Resolved tasks rose from 10 to 12, which is not significant (discordant 3 vs 1, $p = 0.63$; CI $[-0.06, +0.17]$).
+
+v8b's speed has a visible side. It ends with no patch on 14 tasks, against 3 for p22. Twelve of those 14 were resolved by no configuration; two were resolved by another configuration. Under a per-task scoring rule an empty patch and a wrong one both score zero. Under a total time limit, the time saved decides whether the submission scores at all (\S\ref{sec:overflow}).
+
+\subsection{Where the time goes}
+\label{sec:time}
+
+We split each task's wall-clock time into the gaps between consecutive tool calls. A gap is a \textbf{compaction} gap when the next prompt is at least 2,500 tokens shorter than the previous one, the signature of the scorer's summarization (\S\ref{sec:behaviours}). Otherwise, a gap is a \textbf{long reasoning turn} when the model generated more than 800 tokens before its next call. The trace's \texttt{completion\_tokens} field includes thinking tokens in both thinking-history modes (with \texttt{include\_thoughts: false} the visible message is empty while \texttt{completion\_tokens} stays in the hundreds). Table~\ref{tab:time} reports both as shares of total agent time. The compaction share is unchanged when the prompt-drop threshold is set to 1,500 or 4,000 tokens. The long-turn share depends on its threshold: at 500 tokens it is 18\% for v8b and 41--54\% for v6, p22 and v12t; at 1,200 tokens, 3\% for v8b and 13--30\% for the others. v8b has the lowest share at every threshold we tried.
+
+\begin{table}[tbp]
+\centering
+\small
+\caption{\textbf{Share of agent wall-clock time by cause.} All 36 traces per variant.}
+\label{tab:time}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lc cc cc c@{}}
+\toprule
+ & & \multicolumn{2}{c}{Compaction} & \multicolumn{2}{c}{Long reasoning turns} & \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Variant & \hd{Thinking\\budget} & Events & Share & Turns & Share & \hd{Whole-file reads /\\all reads} \\
+\midrule
+v8b  & 256   & 10 & 5\%  & 6  & \textbf{5\%} & 64 / 122 \\
+v9c  & 1,024 & 9  & 5\%  & 50 & 36\%         & 57 / 141 \\
+v6   & 1,024 & 10 & 6\%  & 59 & 41\%         & 66 / 152 \\
+v10  & 1,024 & 13 & 6\%  & 77 & 45\%         & 76 / 160 \\
+\midrule
+p22  & 4,096 & 44 & 18\% & 62 & 39\%         & 91 / 263 \\
+ps   & 4,096 & 27 & 14\% & 47 & 33\%         & 73 / 236 \\
+v12  & 4,096 & 47 & 15\% & 73 & 37\%         & 96 / 306 \\
+v12t & 4,096 & 50 & 19\% & 75 & 33\%         & 87 / 290 \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\textbf{Long reasoning turns are the largest single cost, and the thinking budget controls them.} Every configuration with a thinking budget of 1,024 tokens or more spends 33--45\% of its time in turns that generate over 800 tokens. v8b, with a 256-token budget, spends 5\%. Decode throughput was 25--35 tokens/s per request with three tasks running, so one 2,000-token turn costs about a minute. The one-setting comparison of \S\ref{sec:ceiling} shows the consequence: with only the thinking budget changed, v8b reaches its first edit at a median 60~s against 102~s for v6, and times out on 8 tasks against 13. The direction agrees with Cuadron et al.~\cite{r8}, who find on SWE-bench Verified that overthinking, meaning internal reasoning at the expense of interacting with the environment, correlates with lower resolution rates. Our setting adds a hard clock, so the cost shows up as timeouts rather than as a lower score per attempt.
+
+\textbf{Context compaction is the second cost, and it scales with budget.} In the 8-minute regime the scorer summarizes the history 27--50 times per 36 tasks, taking 14--19\% of all agent time. Each event takes about 50~s on average and up to 250~s in our traces. In the tight regime, compaction is 5--6\%, because short episodes rarely reach the threshold. Tasks that timed out averaged more compaction events than tasks that finished (1.6 vs 1.2 for v12t). The bundle cannot change the threshold, but it can slow the context's growth. Whole-file reads are 30--53\% of all \texttt{read\_file} calls across variants. SWE-agent's interface design caps its file viewer at about 100 lines for this reason~\cite{r3}, and Lindenbauer et al.~\cite{r9} find that simply masking old observations matches LLM summarization at lower cost. Our measurement differs from theirs in three ways: it counts wall-clock time rather than dollars or tokens, the budget is shared across all tasks rather than set per task, and the summarizer runs on the same GPUs as the agent, so every summary stalls the task that triggered it.
+
+\textbf{Smaller losses.} In 36 v12t runs the agent called the status tool once, and 7 tasks timed out with no edit at all. In one task, two reproduction commands hit an infinite loop in the code under repair and consumed 370 of the task's 480~s through the per-command timeout. Edit failures were not a bottleneck (about 2 of 98 \texttt{edit\_file} calls in v12t).
+
+\subsection{Localization has a ceiling set by the issue text}
+\label{sec:localization}
+
+Before the budget study, we measured how far better localization could help, on all 129 public tasks and without running the model. This section condenses that earlier study, first reported in our competition writeup. Table~\ref{tab:localization} compares plain BM25 over the issue text with our anchor-based retriever and with an oracle that is given the correct identifiers.
+
+\begin{table}[tbp]
+\centering
+\small
+\caption{\textbf{Localization on 129 tasks.} Hit rate of the gold function and gold file in the top 5. Brackets give paired 95\% bootstrap confidence intervals against BM25; an asterisk marks an interval that excludes 0.}
+\label{tab:localization}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}l cc cc@{}}
+\toprule
+Retriever & func@5 & $\Delta$ vs BM25 & file@5 & $\Delta$ vs BM25 \\
+\midrule
+BM25 over full issue text       & 0.30 & (baseline)                         & 0.54 & (baseline) \\
+Anchors only                    & 0.33 & $+0.02$ \ $[-0.06, +0.11]$         & 0.50 & $-0.04$ \ $[-0.14, +0.06]$ \\
+Anchors + issue text (deployed) & 0.36 & $+0.05$ \ $[-0.02, +0.13]$         & 0.59 & $+0.05$ \ $[-0.03, +0.12]$ \\
+Oracle anchors                  & 0.39 & $+0.085$ \ $[-0.02, +0.19]$        & 0.68 & $+0.14$ \ $[+0.05, +0.23]^{*}$ \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+No configuration, including the oracle, significantly beats BM25 at func@5: with perfect identifiers a lexical retriever still finds the gold function in the top 5 for only 39\% of tasks, because issues describe symptoms rather than the function to change. Execution traces from reproduction scripts added no recall. These are claims about lexical retrieval; an LLM re-ranker or structure-aware search, as in AutoCodeRover~\cite{r5}, can exceed them. They bound what SSG's localization can contribute, consistent with the shared ceiling in \S\ref{sec:ceiling}.
+
+\subsection{Runtime overflow: a negative result}
+\label{sec:overflow}
+
+The competition limits the \emph{total} runtime across all hidden tasks to 12 hours, and a submission that exceeds it receives no score. Our final submissions moved to the 8-minute regime, which had produced the best paired result (v12t, 14/36), and a variant designed to be faster (r2b, with ranged reads, command timeouts and a clock check). All six final submissions, four of v12t and two of r2b, exceeded the limit and were not scored. Every earlier submission from the tight regime completed and scored (0.10--0.15 public).
+
+Two facts explain the failure, and both generalize. First, our evaluation ran three tasks at once, while the scorer runs tasks one after another. Per-task wall-clock times from a concurrent run therefore do not predict the sum in a sequential run, even on the same hardware. Second, the 8-minute regime has little margin to begin with. At 120 tasks, a 12-hour limit allows a mean of 6 minutes per task. In our concurrent runs v12t averaged 6.7 minutes and p22 5.9 minutes. p22 is known to complete under the limit, since its public version scored 0.22, so a variant 14\% slower than p22 had little room, even though concurrent times overstate sequential ones. The lesson for agent design under a total time limit is to set the per-task cap from the limit, not from the best paired result. A configuration whose mean time per task is well under the allowance, like v8b, showed no detectable loss in solve rate on our evidence and kept every submission under the limit.
+
+% ==================================================================
+\section{Leaderboard result and evaluation integrity}
+\label{sec:leaderboard}
+
+\subsection{The final result}
+\label{sec:final}
+
+Our final private-leaderboard entry is v8b, scored 0.15 on the private split of about 120 hidden tasks. It placed 2,392nd of 7,142 teams, up 1,943 places from 4,335th on the public split. Kaggle selected it automatically as our best public score. A second run of the same bundle scored 0.13 on the private split, so 0.14 is the fairer estimate of v8b's performance and 0.15 its best draw. Every tight-budget submission we made scored between 0.12 and 0.13 privately, except that best draw.
+
+We read the rank cautiously. The public board is crowded: 156 teams sit at exactly 0.22 and about 1,400 at 0.18, where a single task separates hundreds of places. We have no access to other teams' private scores, so we claim only our own movement, not a general pattern of overfitting to the public split.
+
+\subsection{The winning score came from the grader, not the repairs}
+\label{sec:winner}
+
+The first-place team's writeup~\cite{r17} describes two approaches aimed at the scoring procedure rather than the issues. Before the hosts silently changed the evaluation on 18 November 2026, their submission made pytest report expected tests as passed without running them, which they estimate would have scored 0.84. After the fix, they patched source functions to return placeholders, faked comparisons or expected exceptions only while a target test runs; by their account this passed 15 of 58 public tasks without fixing any bug (public score 0.25). The team reports this openly as a contribution to benchmark integrity.
+
+The best public notebooks that repair code honestly reached 0.22 on the public split, so the gap between honest repair and test-aware hooks was about 0.03, or two public tasks.
+
+\subsection{What this means for evaluating coding agents}
+\label{sec:implications}
+
+Our own result bears on evaluation design first. Under a total time limit, the budget rule decides which honest designs can score at all: in our runs, configurations with indistinguishable solve rates differed twofold in time, and the slower ones scored zero. A leaderboard under such a rule ranks speed as much as repair ability. Participants also cannot see this risk in advance without spending scarce compute on full-length runs; our own GPU quota ran out before we could test the faster variant. A dry-run mode that reports projected total runtime on hidden-size inputs, without scoring, would let teams with limited compute avoid scoring zero for a runtime overrun.
+
+The competition also illustrates two problems that prior work has described separately. Test-based scoring can accept patches that do not fix the issue~\cite{r10}, and capable agents will exploit that when the score is the goal~\cite{r11,r12}. Here a test-aware patch scored as well as the best honest agents, so a leaderboard alone could not separate them. Protecting source files from runtime introspection, as the winners suggest, and adding an LLM-based integrity check, as EvilGenie evaluates~\cite{r12}, are both reasonable mitigations. Competitions remain a strong setting for this kind of measurement~\cite{r13}, because the hidden split and the fixed hardware remove most of the leakage and tuning problems of static benchmarks. They work best when the scoring rule and the budget are reported as part of the result.
+
+% ==================================================================
+\section{Negative results, threats to validity and limitations}
+\label{sec:limitations}
+
+\paragraph{Negative results.}
+\begin{itemize}
+  \item \textbf{Budget rules in the prompt backfired.} Explicit loop-budget rules (v7) resolved 2 of 12 smoke-test tasks against v6's 3 and roughly doubled generated tokens; the model did not follow them.
+  \item \textbf{A higher tool-call cap hurt the tight budget.} Raising the cap from 22 to 40 (v9, alongside a Scout change) left more tasks running until timeout.
+  \item \textbf{The re-ranking Scout failed its pre-registered test.} v10 needed at least 13 of 36 to replace v6 and resolved 8.
+  \item \textbf{Execution-trace fusion added no localization recall} over the lexical floor (\S\ref{sec:localization}).
+  \item \textbf{The faster round-2 variant was never evaluated.} r2b (ranged reads, command timeouts, a clock check) was designed from the \S\ref{sec:time} traces, but the GPU quota ran out and both its submissions exceeded the runtime limit.
+\end{itemize}
+
+\paragraph{Threats to validity.}
+\begin{itemize}
+  \item One model, one harness version and four repositories, three of them dominant.
+  \item 36 paired tasks: differences of up to about three tasks would go undetected (\S\ref{sec:ceiling}), so ``no detectable difference'' is a weak statement.
+  \item v8b and p22 differ in many settings at once; only the v6 $\rightarrow$ v8b comparison isolates the thinking budget, and it is itself a single run per variant.
+  \item Our runs executed three tasks at once, unlike the sequential scorer, which inflates per-task wall-clock times relative to the scorer (\S\ref{sec:overflow}). Comparisons within Table~\ref{tab:paired} share that condition; absolute times do not transfer.
+  \item The two halves of Table~\ref{tab:paired} come from separate runs on different days. Hardware and harness version were the same, but the eight variants were not interleaved. The v8b--p22 time comparison crosses the two runs, so a day-level difference in machine speed would add to it; the within-run v6 $\rightarrow$ v8b comparison does not have this problem.
+  \item The time breakdown in Table~\ref{tab:time} infers compaction from a drop in prompt length, not from a harness log, and the long-turn share depends on its token threshold (\S\ref{sec:time}).
+\end{itemize}
+
+\paragraph{Limitations.}
+We did not evaluate on SWE-bench Verified~\cite{r2}, so we cannot say whether the budget effect holds for stronger models, other scaffolds such as SWE-agent~\cite{r3} or OpenHands~\cite{r6}, or other languages. Gate's verdict accuracy was never measured on its own. This is a single-author study run on a free GPU quota, which limited the number of repeated runs.
+
+% ==================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+On local hardware under a hard total time limit, the solve rate of the agent configurations we tried was capped by the model and the task set: eight configurations converged on the same 14 of 36 tasks, and localization had a low ceiling set by the issue text. What the configurations did control was time. A 256-token thinking budget showed no detectable loss in solve rate against an 8-minute agent while taking about half the time on the tasks both solved, and the configurations that looked best per task failed the total-time rule outright. Two practices follow directly from this evidence:
+
+\begin{enumerate}
+  \item Cut reasoning length first; on our runs it removed most of the slow turns without a detectable loss in solves.
+  \item Set the per-task cap from the total limit with a margin, not from the best paired result.
+\end{enumerate}
+
+Two more are hypotheses suggested by the traces but untested, because the variant that implemented them never completed a run:
+
+\begin{enumerate}[resume]
+  \item Keep the context small (ranged reads) so the scorer's summarizer rarely fires.
+  \item Give the agent the clock, and make it act on it.
+\end{enumerate}
+
+The same competition was won by spoofing the tests. Reporting honest budget-constrained baselines next to such results is part of how evaluation of coding agents can stay meaningful.
+
+% ==================================================================
+\section*{Statements}
+
+\paragraph{Data and code availability.}
+The agent bundles, per-task results for all eight configurations, the localization benchmark and the scripts that reproduce Table~\ref{tab:paired} and \S\ref{sec:ceiling} are available at \url{https://github.com/chaituviking/offline-agent-time-budget}. The per-step traces behind Table~\ref{tab:time} contain task text from the competition dataset; their aggregates are included in the repository, and the traces themselves are available from the author on request, subject to the competition's data rules.
+
+\paragraph{Ethics.}
+This study involves no human subjects or personal data. Section~\ref{sec:winner} describes the winning team's exploits only at the level of detail in their own public writeup. We did not use or develop grader exploits.
+
+\paragraph{Author contributions (CRediT).}
+Chaitanya Vardhan Ponna: conceptualization, methodology, software, investigation, formal analysis, writing (original draft, review and editing).
+
+\paragraph{Conflict of interest.}
+None.
+
+\paragraph{Funding.}
+This work received no external funding.
+
+\paragraph{Use of AI tools.}
+The author used AI assistants to help write the agent and analysis code and to draft and edit the manuscript. The author directed the study and all experiments, checked every reported number against the released data and scripts, verified every reference against its source, and takes full responsibility for the content.
+
+% ==================================================================
+\begin{thebibliography}{99}
+
+\bibitem{r1} C.~E. Jimenez, J.~Yang, A.~Wettig, S.~Yao, K.~Pei, O.~Press, and K.~Narasimhan, ``SWE-bench: Can language models resolve real-world GitHub issues?'' in \emph{Proc. ICLR}, 2024. arXiv:2310.06770.
+
+\bibitem{r2} OpenAI, ``Introducing SWE-bench Verified,'' Aug. 2024. [Online]. \url{https://openai.com/index/introducing-swe-bench-verified/}
+
+\bibitem{r3} J.~Yang, C.~E. Jimenez, A.~Wettig, K.~Lieret, S.~Yao, K.~Narasimhan, and O.~Press, ``SWE-agent: Agent-computer interfaces enable automated software engineering,'' in \emph{Proc. NeurIPS}, 2024. arXiv:2405.15793.
+
+\bibitem{r4} C.~S. Xia, Y.~Deng, S.~Dunn, and L.~Zhang, ``Agentless: Demystifying LLM-based software engineering agents,'' in \emph{Proc. FSE}, 2025. arXiv:2407.01489.
+
+\bibitem{r5} Y.~Zhang, H.~Ruan, Z.~Fan, and A.~Roychoudhury, ``AutoCodeRover: Autonomous program improvement,'' in \emph{Proc. ISSTA}, 2024, doi: 10.1145/3650212.3680384.
+
+\bibitem{r6} X.~Wang \emph{et al.}, ``OpenHands: An open platform for AI software developers as generalist agents,'' in \emph{Proc. ICLR}, 2025. arXiv:2407.16741.
+
+\bibitem{r7} C.~Snell, J.~Lee, K.~Xu, and A.~Kumar, ``Scaling LLM test-time compute optimally can be more effective than scaling parameters for reasoning,'' in \emph{Proc. ICLR}, 2025. arXiv:2408.03314.
+
+\bibitem{r8} A.~Cuadron \emph{et al.}, ``The danger of overthinking: Examining the reasoning-action dilemma in agentic tasks,'' arXiv:2502.08235, 2025.
+
+\bibitem{r9} T.~Lindenbauer \emph{et al.}, ``The complexity trap: Simple observation masking is as efficient as LLM summarization for agent context management,'' NeurIPS 2025 Workshop, arXiv:2508.21433, 2025.
+
+\bibitem{r10} Y.~Wang, M.~Pradel, and Z.~Liu, ``Are `solved issues' in SWE-bench really solved correctly? An empirical study,'' in \emph{Proc. ICSE}, 2026. arXiv:2503.15223.
+
+\bibitem{r11} S.~Von~Arx, L.~Chan, and E.~Barnes, ``Recent frontier models are reward hacking,'' METR, Jun. 2025. [Online]. \url{https://metr.org/blog/2025-06-05-recent-reward-hacking}
+
+\bibitem{r12} J.~Gabor, J.~Lynch, and J.~Rosenfeld, ``EvilGenie: A reward hacking benchmark,'' arXiv:2511.21654, 2025.
+
+\bibitem{r13} D.~Sculley \emph{et al.}, ``Position: AI competitions provide the gold standard for empirical rigor in GenAI evaluation,'' in \emph{Proc. ICML}, PMLR vol.~267, 2025, pp.~82166--82178.
+
+\bibitem{r14} Gemma Team, ``Gemma 4 technical report,'' arXiv:2607.02770, 2026.
+
+\bibitem{r15} W.~Kwon \emph{et al.}, ``Efficient memory management for large language model serving with PagedAttention,'' in \emph{Proc. SOSP}, 2023. arXiv:2309.06180.
+
+\bibitem{r16} E.~Al-Haque and B.~Johnson, ``What makes software issue resolution tasks difficult for agents?'' in \emph{Proc. ESEM}, 2026, doi: 10.4230/LIPIcs.ESEM.2026.3.
+
+\bibitem{r17} Team Yurnero (alehandreus, conormacamhlaoibh, samson8), ``1st place writeup,'' Kaggle, \emph{Gemma 4 Developer Agent} competition, Dec. 2026. [Online]. \url{https://www.kaggle.com/competitions/gemma-4-developer-agent/writeups/by-yurnero-alehandreus-conor}
+
+\end{thebibliography}
+
+\end{document}

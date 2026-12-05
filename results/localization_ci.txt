@@ -1,0 +1,47 @@
+Paired CIs vs plain BM25  (no-repro configs, n=129)
+
+== fn@5 ==
+  bm25               0.302   (baseline)
+  floor              0.326   vs bm25 +0.023 [-0.062,+0.109] 
+  oracle_anchors     0.388   vs bm25 +0.085 [-0.016,+0.186] 
+  field_weighted     0.326   vs bm25 +0.023 [-0.062,+0.101] 
+  deployed(query)    0.357   vs bm25 +0.054 [-0.023,+0.132] 
+  >> deployed - floor (query lever): +0.031 [-0.008,+0.078] 
+
+== f@5 ==
+  bm25               0.543   (baseline)
+  floor              0.504   vs bm25 -0.039 [-0.140,+0.062] 
+  oracle_anchors     0.682   vs bm25 +0.140 [+0.047,+0.233]*
+  field_weighted     0.519   vs bm25 -0.023 [-0.116,+0.070] 
+  deployed(query)    0.589   vs bm25 +0.047 [-0.031,+0.124] 
+  >> deployed - floor (query lever): +0.085 [+0.023,+0.147]*
+
+== fn@10 ==
+  bm25               0.403   (baseline)
+  floor              0.434   vs bm25 +0.031 [-0.054,+0.116] 
+  oracle_anchors     0.496   vs bm25 +0.093 [+0.000,+0.186] 
+  field_weighted     0.419   vs bm25 +0.016 [-0.070,+0.101] 
+  deployed(query)    0.465   vs bm25 +0.062 [-0.008,+0.132] 
+
+== f@10 ==
+  bm25               0.628   (baseline)
+  floor              0.574   vs bm25 -0.054 [-0.147,+0.039] 
+  oracle_anchors     0.736   vs bm25 +0.109 [+0.023,+0.194]*
+  field_weighted     0.574   vs bm25 -0.054 [-0.147,+0.039] 
+  deployed(query)    0.698   vs bm25 +0.070 [+0.000,+0.140] 
+
+== fn@1 ==
+  bm25               0.078   (baseline)
+  floor              0.155   vs bm25 +0.078 [+0.008,+0.147]*
+  oracle_anchors     0.186   vs bm25 +0.109 [+0.031,+0.186]*
+  field_weighted     0.171   vs bm25 +0.093 [+0.023,+0.163]*
+  deployed(query)    0.163   vs bm25 +0.085 [+0.023,+0.155]*
+
+== f@1 ==
+  bm25               0.271   (baseline)
+  floor              0.310   vs bm25 +0.039 [-0.054,+0.132] 
+  oracle_anchors     0.434   vs bm25 +0.163 [+0.062,+0.264]*
+  field_weighted     0.333   vs bm25 +0.062 [-0.031,+0.155] 
+  deployed(query)    0.372   vs bm25 +0.101 [+0.016,+0.194]*
+
+(* = 95%% CI excludes 0)

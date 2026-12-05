@@ -1,0 +1,19 @@
+# SSG Design A root agent: one disciplined coder + two deterministic skills.
+# Graph tools deliberately NOT declared: they underperformed BM25 in public
+# measurements and every advertised tool costs prompt space [H 5.2].
+name: ssg_coder
+model: gemma-4-31b-it-qat-w4a16-ct
+description: Token-frugal Scout-Strike-Gate repair agent
+instruction: !include prompts/system.md
+tools:
+  - run_command
+  - read_file
+  - edit_file
+  - submit_patch
+  - get_status
+# NOTE (E1): verify against HARNESS_README whether run_skill_script must be
+# declared here explicitly when skills are listed; add it if so.
+skills:
+  - skills/scout
+  - skills/gate
+generate_content_config: !include configs/sampling.yaml

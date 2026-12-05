@@ -1,0 +1,9 @@
+# Per-task budgets. max_time_minutes is the E0-calibrated value: the 12h limit
+# binds on the SUM, the anytime-commit discipline keeps the behavioral mean
+# near 4 min, so a 4.5-min ceiling leaves ~10.4h worst case with 120 tasks.
+# Recompute after E0 (see tools/decode_budget_sweep.py and ssg doc section 5.1).
+evaluation:
+  max_time_minutes: 4.5
+  timeout_seconds: 60
+  max_tool_calls: 22
+  max_turns: 48

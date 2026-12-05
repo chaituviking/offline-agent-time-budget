@@ -1,0 +1,9 @@
+# E2 sweeps thinking_budget over {0, 512, 1024, 4096}; 1024 is the pre-measurement default.
+# Omit thinking_level with vLLM [H 2.4]. max_output_tokens 4096 avoids the
+# ContextWindowExceededError seen at 8192 near the 32k window.
+temperature: 0.2
+top_p: 0.95
+max_output_tokens: 4096
+thinking_config:
+  thinking_budget: 256
+  include_thoughts: false
